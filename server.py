@@ -91,25 +91,63 @@ async def _check_auth(cookies: dict[str, str]) -> bool:
 
 # ── OTP reader ────────────────────────────────────────────────────────────────
 
-def _read_otp_raw(window_seconds: int = 300) -> dict | None:
-    result = subprocess.run(
-        [sys.executable, str(OTP_READER), "--json", "--window", str(window_seconds), "--loose"],
-        capture_output=True, text=True, timeout=10,
-    )
-    if result.returncode == 0 and result.stdout.strip():
-        return json.loads(result.stdout.strip())
-    return None
+def _read_otp_raw(window_seconds: int = 300) -> tuple[dict | None, str | None]:
+    """Read the newest Meitav OTP from iMessage.
+
+    Returns `(hit, reader_error)`. `reader_error` is non-None ONLY when the reader
+    could not run — missing script, crash, or macOS withholding Full Disk Access.
+    A healthy reader that simply found no message returns `(None, None)`.
+
+    Collapsing those two into a bare `None` is what made a failed login blame Full
+    Disk Access: on 2026-08-13 a login was submitted without the required ID, so
+    Meitav never sent an SMS at all, and the caller reported a permissions problem
+    that did not exist. "No code yet" and "I cannot read codes" are different facts.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, str(OTP_READER), "--json", "--window", str(window_seconds), "--loose"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:
+        return None, f"OTP reader failed to run: {exc}"
+
+    # The exit code cannot tell the two apart — otp_reader.py returns 1 both when
+    # it searched successfully and found nothing AND when it could not read
+    # chat.db at all. Under --json the discriminator is stdout: "no match" still
+    # prints `null`, while a real failure (missing chat.db, no Full Disk Access,
+    # a traceback) prints nothing and leaves the reason on stderr.
+    out = result.stdout.strip()
+    if out == "null":
+        return None, None  # reader is healthy, no message matched yet
+    if not out:
+        detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ""
+        return None, detail or f"OTP reader exited {result.returncode} with no output"
+    try:
+        parsed = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return None, f"OTP reader returned unparseable output: {exc}"
+    return (parsed, None) if parsed else (None, None)
 
 
-async def _wait_for_otp(window: int = 120, poll_interval: int = 4, max_wait: int = 90) -> str | None:
+async def _wait_for_otp(
+    window: int = 120, poll_interval: int = 4, max_wait: int = 90
+) -> tuple[str | None, str | None]:
+    """Poll for an OTP. Returns `(code, reader_error)`.
+
+    A broken reader is returned immediately rather than polled against for the
+    full 90s — it will not start working on its own, and the wait only delays a
+    diagnosis the first poll already has.
+    """
     subprocess.run(["open", "-g", "-a", "Messages"], check=False)  # ensure Messages is running so SMS syncs
     deadline = time.time() + max_wait
     while time.time() < deadline:
-        hit = _read_otp_raw(window_seconds=window)
+        hit, reader_error = _read_otp_raw(window_seconds=window)
         if hit:
-            return hit["code"]
+            return hit["code"], None
+        if reader_error:
+            return None, reader_error
         await asyncio.sleep(poll_interval)
-    return None
+    return None, None
 
 
 # ── Login via Playwright ──────────────────────────────────────────────────────
@@ -123,8 +161,27 @@ async def tool_login(phone: str, id_number: str = "") -> str:
             "  pip3 install playwright && python3 -m playwright install chromium"
         )
 
-    if not phone.strip():
-        return "❌ Phone number required."
+    # Validate BEFORE launching a browser. Meitav's form requires both the ID and
+    # the phone; submitting without the ID is accepted by the page but no SMS is
+    # ever sent, so the run used to sail past this point, block 90s waiting for a
+    # code that could not arrive, and then blame Full Disk Access. Both fields are
+    # checked here so a bad call costs a sentence instead of a minute and a half.
+    phone_digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(phone_digits) != 10:
+        return (
+            f"❌ Phone must be 10 digits (e.g. 0501234567) — got {len(phone_digits)}: "
+            f"{phone!r}"
+        )
+
+    id_digits = "".join(ch for ch in id_number if ch.isdigit())
+    if len(id_digits) != 9:
+        return (
+            "❌ Israeli ID (תעודת זהות) is required and must be 9 digits — "
+            f"got {len(id_digits)}.\n"
+            "Meitav's login form needs BOTH the ID and the phone. Without the ID the "
+            "form submits but no SMS is sent, so the login can only time out.\n"
+            "Pass it as `id_number` (keep any leading zero, e.g. \"012345678\")."
+        )
 
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=False)
@@ -204,12 +261,22 @@ async def tool_login(phone: str, id_number: str = "") -> str:
 
         await asyncio.sleep(3)
 
-        otp = await _wait_for_otp(window=120, poll_interval=4, max_wait=90)
+        otp, reader_error = await _wait_for_otp(window=120, poll_interval=4, max_wait=90)
         if not otp:
             await browser.close()
+            if reader_error:
+                return (
+                    f"❌ Could not read the OTP from iMessage: {reader_error}\n"
+                    "This is a reader problem, not a login problem. Check Full Disk "
+                    "Access for whatever runs this server (Terminal or the desktop "
+                    "app), and that Messages is signed in and syncing SMS."
+                )
             return (
-                "❌ OTP not received within 90s. "
-                "Check Full Disk Access is granted to Terminal."
+                "❌ No OTP arrived within 90s — and the iMessage reader is working, "
+                "so Meitav most likely never sent one.\n"
+                "That points at the form being rejected rather than at this Mac: "
+                "verify the ID and phone are correct and belong to the same Meitav "
+                "account. A visible browser window is open — check what it shows."
             )
 
         otp_selectors = [
@@ -300,9 +367,11 @@ async def tool_login(phone: str, id_number: str = "") -> str:
 # ── Tool handlers ─────────────────────────────────────────────────────────────
 
 async def tool_read_otp(window: int = 300) -> str:
-    hit = _read_otp_raw(window_seconds=window)
+    hit, reader_error = _read_otp_raw(window_seconds=window)
+    if reader_error:
+        return f"❌ OTP reader could not run: {reader_error}"
     if not hit:
-        return f"No OTP found in the last {window} seconds."
+        return f"No OTP found in the last {window} seconds (the reader itself is working)."
     return json.dumps(hit, ensure_ascii=False, indent=2)
 
 
@@ -471,18 +540,22 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="login",
             description=(
-                "Fully automated Meitav Dash login. "
-                "Opens a browser, enters your phone number, waits for the SMS OTP "
-                "(reads it automatically from iMessage), enters it, and saves "
-                "session cookies to disk. Run once; cookies persist until session expires."
+                "Fully automated Meitav Dash login. Opens a VISIBLE browser, fills the "
+                "ID and phone, waits for the SMS OTP (read automatically from iMessage), "
+                "enters it, and saves session cookies to disk. Run once; cookies persist "
+                "until the session expires.\n"
+                "BOTH id_number and phone are required — Meitav's form accepts a submit "
+                "without the ID but then never sends an SMS, so the login can only time "
+                "out. Keep the browser window visible: the site resets headless "
+                "connections."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "phone": {"type": "string", "description": "Meitav phone number (e.g. 0501234567)"},
-                    "id_number": {"type": "string", "description": "Israeli ID / תעודת זהות (9 digits, e.g. 012345678)"}
+                    "phone": {"type": "string", "description": "Meitav phone number, 10 digits (e.g. 0501234567)"},
+                    "id_number": {"type": "string", "description": "Israeli ID / תעודת זהות, 9 digits, keep any leading zero (e.g. 012345678). Required — without it no SMS is sent."}
                 },
-                "required": ["phone"]
+                "required": ["phone", "id_number"]
             }
         ),
         Tool(
