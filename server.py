@@ -460,7 +460,8 @@ async def tool_get_holdings() -> str:
     if r.status_code != 200:
         return f"❌ API error {r.status_code}"
 
-    EQUITY = {"מניות זרות", "מניות בש\"ח"}
+    # "מ.ישר בחול" = foreign stock bought directly on the foreign exchange
+    EQUITY = {"מניות זרות", "מניות בש\"ח", "מ.ישר בחול"}
     holdings = []
     for row in r.json():
         typ = (row.get("teurSugNiar") or "").strip()
